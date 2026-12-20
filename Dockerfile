@@ -1,7 +1,6 @@
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-ARG RUNNER_VERSION=2.337.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget git jq rsync zip unzip sudo lsb-release gnupg \
@@ -98,9 +97,14 @@ RUN groupadd -f docker \
     && echo "runner ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
 # GitHub Actions runner
+ARG RUNNER_VERSION=2.339.1
+ARG RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
 RUN cd /home/runner \
     && curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
-    | tar xz \
+    -o /tmp/runner.tar.gz \
+    && echo "${RUNNER_SHA256}  /tmp/runner.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/runner.tar.gz \
+    && rm /tmp/runner.tar.gz \
     && chown -R runner:runner /home/runner
 
 COPY entrypoint.sh /entrypoint.sh

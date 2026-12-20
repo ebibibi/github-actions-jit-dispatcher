@@ -53,10 +53,10 @@ Create a [fine-grained PAT](https://github.com/settings/tokens?type=beta) with:
 docker build -t ghactions-runner:latest .
 ```
 
-You can customize the runner version:
+To override the runner version, set both arguments using the Linux x64 archive and its SHA-256 from the [official release](https://github.com/actions/runner/releases). Test the candidate with one JIT job before tagging it as latest.
 
 ```bash
-docker build --build-arg RUNNER_VERSION=2.333.1 -t ghactions-runner:latest .
+docker build --build-arg RUNNER_VERSION="$version" --build-arg RUNNER_SHA256="$sha256" -t ghactions-runner:candidate .
 ```
 
 ### 3. Run the dispatcher
