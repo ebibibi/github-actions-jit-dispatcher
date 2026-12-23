@@ -37,6 +37,7 @@ No Kubernetes. No Actions Runner Controller. Just Python + Docker.
 - **Docker isolation** — jobs run in containers, not on the host. Clean environment every time.
 - **Adaptive polling** — interval auto-adjusts based on repo count to stay within API rate limits: `max(10, ceil(3600 × (N+2) / budget))` seconds.
 - **Dynamic repo discovery** — every hour, repos whose workflow files mention the `self-hosted` label are selected. Repos that only use GitHub-hosted runners are never polled, and a repo's workflow files are re-read only after it has been pushed.
+- **Fair, but not idle** — each poll cycle first gives every waiting repo a runner, then shares the remaining free slots among the repos that still have queued jobs. One slot stays open for a repo that shows up later.
 - **Shares the rate limit politely** — the REST limit (5,000/hour) belongs to your account, not to the dispatcher. When fewer than `RATE_LIMIT_RESERVE` requests remain, or a request is rate limited, the dispatcher stops calling the API until the reset time.
 
 ## Quick Start
@@ -93,6 +94,8 @@ All configuration is via environment variables:
 | `REPOS_REFRESH_SEC` | No | `3600` | Repo discovery interval (seconds) |
 | `API_BUDGET_PER_HOUR` | No | `1500` | GitHub API call budget per hour for polling |
 | `RATE_LIMIT_RESERVE` | No | `1000` | Pause until the reset when fewer requests than this remain |
+| `MAX_PER_REPO_PER_CYCLE` | No | `1` | Runners a repo may take before every other waiting repo has been served |
+| `BURST_RESERVE` | No | `1` (`0` if `MAX_CONCURRENT` < 4) | Slots that a repo which already has a runner may not take |
 | `RUNNER_LABELS` | No | `self-hosted,linux,x64` | Comma-separated runner labels |
 | `DOCKER_SOCKET` | No | `/var/run/docker.sock` | Path to Docker socket |
 | `DOCKER_SOCKET_REPOS` | No | *(empty)* | Comma-separated repos allowed to mount the Docker socket. **Empty means no repo gets it.** |
