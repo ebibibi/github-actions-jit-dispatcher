@@ -14,7 +14,12 @@ Configuration via environment variables:
   RATE_LIMIT_RESERVE    Pause all calls until the rate-limit reset once fewer
                         than this many requests remain (default: 1000). The
                         limit is shared with every other tool on the account.
-  MAX_PER_REPO_PER_CYCLE Max runners spawned per repo in one poll cycle (default: 1)
+  MAX_PER_REPO_PER_CYCLE Runners a repo may take before every other waiting repo
+                        has been served (default: 1). Slots still free after
+                        that are shared out among the repos with jobs left.
+  BURST_RESERVE         Slots a repo that already has a runner may not take, so
+                        a repo that shows up later is not kept waiting
+                        (default: 1, or 0 when MAX_CONCURRENT is below 4)
   RUNNER_LABELS         Comma-separated runner labels (default: self-hosted,linux,x64)
   DOCKER_SOCKET         Path to Docker socket (default: /var/run/docker.sock)
   DOCKER_SOCKET_REPOS   Comma-separated repos allowed to mount the Docker
@@ -29,6 +34,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -60,7 +66,10 @@ RUNNER_MEMORY = os.environ.get("RUNNER_MEMORY", "8g")
 RUNNER_CPUS = os.environ.get("RUNNER_CPUS", "4")
 RUNNER_PIDS_LIMIT = os.environ.get("RUNNER_PIDS_LIMIT", "2048")
 MAX_PER_REPO_PER_CYCLE = int(os.environ.get("MAX_PER_REPO_PER_CYCLE", "1"))
+BURST_RESERVE = int(os.environ.get("BURST_RESERVE", "1" if MAX_CONCURRENT >= 4 else "0"))
 MIN_POLL_INTERVAL = 10
+# GitHub rejects runner names longer than this
+MAX_RUNNER_NAME = 64
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,6 +86,8 @@ cached_repos: list[str] = []
 repos_last_refreshed: float = 0
 # Rotating scan offset for poll_cycle, advanced each cycle to keep repos fair
 poll_offset: int = 0
+# (poll interval, repo count) last written to the log
+logged_poll_interval: tuple[int, int] | None = None
 # Epoch seconds until which no API call is made (rate limit exhausted or low)
 rate_limited_until: float = 0
 # repo name -> (pushed_at, targets self-hosted). Lets discovery skip repos that
@@ -269,6 +280,21 @@ def calc_poll_interval(num_repos: int) -> int:
     return max(MIN_POLL_INTERVAL, math.ceil(3600 * (num_repos + 2) / API_CALLS_PER_HOUR_BUDGET))
 
 
+def update_poll_interval(num_repos: int) -> int:
+    """Return the poll interval, logging it whenever it or the repo count changes.
+
+    The interval stretches as repos are added to stay inside the API budget.
+    Without a log line that only shows up as "CI feels slow".
+    """
+    global logged_poll_interval
+
+    interval = calc_poll_interval(num_repos)
+    if (interval, num_repos) != logged_poll_interval:
+        log.info("Poll interval: %ds for %d repos", interval, num_repos)
+        logged_poll_interval = (interval, num_repos)
+    return interval
+
+
 def get_active_runs(repo: str) -> list[dict]:
     result = github_api("GET", f"/repos/{OWNER}/{repo}/actions/runs?per_page=50")
     if result and isinstance(result, dict):
@@ -289,9 +315,16 @@ def get_pending_jobs(repo: str, run_id: int) -> list[dict]:
     return []
 
 
+def runner_name(repo: str) -> str:
+    """A name unique even among runners started for one repo in the same second."""
+    suffix = f"-{int(time.time())}-{secrets.token_hex(3)}"
+    prefix = f"jit-{repo}"[: MAX_RUNNER_NAME - len(suffix)]
+    return prefix + suffix
+
+
 def generate_jit_config(repo: str) -> dict | None:
     data = {
-        "name": f"jit-{repo}-{int(time.time())}",
+        "name": runner_name(repo),
         "runner_group_id": 1,
         "labels": RUNNER_LABELS,
         "work_folder": "_work",
@@ -382,14 +415,51 @@ def prune_spawned_jobs():
         del spawned_jobs[jid]
 
 
+def find_unserved_jobs(repo: str, limit: int) -> list[int]:
+    """IDs of queued jobs no runner was started for, reading no more than needed."""
+    found: list[int] = []
+    for run in get_active_runs(repo):
+        for job in get_pending_jobs(repo, run["id"]):
+            if job["id"] not in spawned_jobs:
+                found.append(job["id"])
+        if len(found) >= limit:
+            break
+    return found[:limit]
+
+
+def free_slots_for(repo: str) -> int:
+    """Slots this repo may take now, leaving BURST_RESERVE to repos without a runner."""
+    with runner_lock:
+        free = MAX_CONCURRENT - len(active_runners)
+        has_runner = any(info["repo"] == repo for info in active_runners.values())
+    return max(0, free - BURST_RESERVE) if has_runner else max(0, free)
+
+
+def start_runner_for(repo: str, job_id: int) -> bool:
+    jit = generate_jit_config(repo)
+    if not jit or not spawn_runner(jit, repo):
+        return False
+    spawned_jobs[job_id] = time.time()
+    return True
+
+
+def share_free_slots(waiting: dict[str, list[int]]) -> None:
+    """Hand the slots nobody else asked for to the remaining jobs, one per repo in turn."""
+    while waiting:
+        for repo, jobs in list(waiting.items()):
+            if rate_limit_pause() > 0:
+                return
+            if not jobs or free_slots_for(repo) == 0:
+                del waiting[repo]
+                continue
+            start_runner_for(repo, jobs.pop(0))
+
+
 def poll_cycle(repos: list[str]):
     global poll_offset
 
     cleanup_finished()
     prune_spawned_jobs()
-
-    with runner_lock:
-        total_active = len(active_runners)
 
     # Scanning in a fixed order every cycle lets repos that continuously produce
     # jobs hold all MAX_CONCURRENT slots, so repos later in the list never get
@@ -399,34 +469,23 @@ def poll_cycle(repos: list[str]):
         repos = repos[poll_offset:] + repos[:poll_offset]
         poll_offset += 1
 
+    # A repo with a burst of queued jobs (a batch of Dependabot PRs, say) would
+    # otherwise claim every free slot. Serve each repo up to its share first and
+    # share out what is left only after every repo has been looked at.
+    waiting: dict[str, list[int]] = {}
     for repo in repos:
-        if total_active >= MAX_CONCURRENT or rate_limit_pause() > 0:
+        if len(active_runners) >= MAX_CONCURRENT or rate_limit_pause() > 0:
             break
+        free = free_slots_for(repo)
+        if free == 0:
+            continue
+        jobs = find_unserved_jobs(repo, free)
+        for job_id in jobs[:MAX_PER_REPO_PER_CYCLE]:
+            start_runner_for(repo, job_id)
+        if len(jobs) > MAX_PER_REPO_PER_CYCLE:
+            waiting[repo] = jobs[MAX_PER_REPO_PER_CYCLE:]
 
-        # A repo with a burst of queued jobs (a batch of Dependabot PRs, say)
-        # would otherwise claim every free slot in a single cycle and keep doing
-        # so on the next one. Take at most one slot per repo per cycle so the
-        # capacity is spread across repos.
-        spawned_here = 0
-
-        active_runs = get_active_runs(repo)
-        for run in active_runs:
-            if spawned_here >= MAX_PER_REPO_PER_CYCLE:
-                break
-            run_id = run["id"]
-            pending_jobs = get_pending_jobs(repo, run_id)
-
-            for job in pending_jobs:
-                job_id = job["id"]
-                if job_id in spawned_jobs:
-                    continue
-                if total_active >= MAX_CONCURRENT or spawned_here >= MAX_PER_REPO_PER_CYCLE:
-                    break
-                jit = generate_jit_config(repo)
-                if jit and spawn_runner(jit, repo):
-                    spawned_jobs[job_id] = time.time()
-                    total_active += 1
-                    spawned_here += 1
+    share_free_slots(waiting)
 
 
 def signal_handler(sig, _frame):
@@ -460,7 +519,7 @@ def main():
             continue
         try:
             repos = discover_repos()
-            poll_interval = calc_poll_interval(len(repos))
+            poll_interval = update_poll_interval(len(repos))
             poll_cycle(repos)
         except Exception as e:
             log.error("Poll cycle error: %s", e, exc_info=True)
