@@ -165,13 +165,13 @@ USER runner
 
 ## How It Works
 
-1. **Repo Discovery** — Every 5 minutes, queries `/user/repos` + `/actions/workflows` to find repos with workflows. New repos are picked up automatically.
+1. **Repo Discovery** — Every hour by default (`REPOS_REFRESH_SEC`), lists your repos with `/user/repos` and reads the files in `.github/workflows` to find the ones that target self-hosted runners. New repos are picked up at the next refresh.
 
 2. **Job Detection** — For each repo, checks `/actions/runs` for queued/in-progress runs, then `/actions/runs/{id}/jobs` for queued jobs matching the configured labels.
 
 3. **JIT Config** — Calls `generate-jitconfig` to get a one-time runner configuration. No need to register/deregister runners.
 
-4. **Container Spawn** — Runs `docker run --rm` with the JIT config. The Docker socket is mounted so workflows can use Docker commands.
+4. **Container Spawn** — Runs `docker run --rm` with the JIT config. The Docker socket is mounted only for repos listed in `DOCKER_SOCKET_REPOS`; every other repo runs without it.
 
 5. **Cleanup** — Containers auto-remove on exit (`--rm`). The dispatcher tracks PIDs and logs completion status.
 
@@ -183,7 +183,7 @@ GitHub allows 5,000 API calls/hour. The dispatcher uses an adaptive polling inte
 interval = max(10s, ceil(3600 × (num_repos + 2) / budget))
 ```
 
-With the default budget of 4,000 and 37 repos, this gives ~36 second intervals — well within limits.
+With the default budget of 1,500 and 37 repos, this gives an interval of about 94 seconds, which leaves most of the account's limit for your other tools.
 
 ## License
 
