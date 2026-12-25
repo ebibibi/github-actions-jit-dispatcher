@@ -90,9 +90,15 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     && apt-get update && apt-get install -y docker-ce-cli \
     && rm -rf /var/lib/apt/lists/*
 
+# libyaml: the Ruby that setup-ruby downloads needs it to run `gem install`
+RUN apt-get update && apt-get install -y --no-install-recommends libyaml-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # Runner user
 RUN groupadd -f docker \
     && useradd -m -s /bin/bash runner \
+    `# setup-ruby and friends install here, as on GitHub-hosted runners` \
+    && install -d -o runner -g runner /opt/hostedtoolcache \
     && usermod -aG sudo,docker runner \
     && echo "runner ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
