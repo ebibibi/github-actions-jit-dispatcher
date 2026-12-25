@@ -93,6 +93,8 @@ RUN install -m 0755 -d /etc/apt/keyrings \
 # Runner user
 RUN groupadd -f docker \
     && useradd -m -s /bin/bash runner \
+    `# setup-ruby and friends install here, as on GitHub-hosted runners` \
+    && install -d -o runner -g runner /opt/hostedtoolcache \
     && usermod -aG sudo,docker runner \
     && echo "runner ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
